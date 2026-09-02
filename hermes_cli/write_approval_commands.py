@@ -126,7 +126,9 @@ def _approve(subsystem: str, rest: List[str], memory_store) -> str:
     for rec in targets:
         ok, msg = _apply_one(subsystem, rec, memory_store)
         if ok:
-            wa.discard_pending(subsystem, rec["id"])
+            # Bind cleanup to the exact inode read above. A concurrently
+            # replaced approval request must remain queued for its own review.
+            wa.discard_pending(subsystem, rec["id"], expected_record=rec)
             applied += 1
         else:
             failed.append(f"{rec['id']}: {msg}")
@@ -162,12 +164,15 @@ def _reject(subsystem: str, rest: List[str]) -> str:
     if target.lower() == "all":
         n = 0
         for rec in wa.list_pending(subsystem):
-            if wa.discard_pending(subsystem, rec["id"]):
+            if wa.discard_pending(subsystem, rec["id"], expected_record=rec):
                 n += 1
         return f"Rejected {n} pending {subsystem} write(s)."
-    if wa.discard_pending(subsystem, target):
+    rec = wa.get_pending(subsystem, target)
+    if rec is None:
+        return f"No pending {subsystem} write with id '{target}'."
+    if wa.discard_pending(subsystem, target, expected_record=rec):
         return f"Rejected pending {subsystem} write '{target}'."
-    return f"No pending {subsystem} write with id '{target}'."
+    return f"Pending {subsystem} write '{target}' changed; replacement retained."
 
 
 def _diff(rest: List[str]) -> str:

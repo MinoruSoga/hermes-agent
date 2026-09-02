@@ -44,13 +44,12 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import time
 import uuid
-from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from hermes_constants import get_hermes_home
+from tools import pending_store
 
 logger = logging.getLogger(__name__)
 
@@ -107,8 +106,24 @@ def _normalize_enabled(value: Any) -> bool:
 # Pending store (file-backed)
 # ---------------------------------------------------------------------------
 
-def _pending_dir(subsystem: str) -> Path:
-    return get_hermes_home() / "pending" / subsystem
+class _PendingRecord(dict):
+    """A normal dict carrying the inode identity used for safe deletion."""
+
+
+def _persist_pending_record(
+    subsystem: str,
+    pending_id: str,
+    record: Dict[str, Any],
+) -> None:
+    if subsystem not in _SUBSYSTEMS:
+        raise ValueError(f"Unknown pending subsystem: {subsystem!r}")
+    text = json.dumps(record, ensure_ascii=False, indent=2)
+    pending_store.atomic_write_pending_file(
+        get_hermes_home(),
+        subsystem,
+        pending_id,
+        text,
+    )
 
 
 def stage_write(subsystem: str, payload: Dict[str, Any],
@@ -140,64 +155,97 @@ def stage_write(subsystem: str, payload: Dict[str, Any],
         "payload": payload,
     }
     try:
-        d = _pending_dir(subsystem)
-        d.mkdir(parents=True, exist_ok=True)
-        path = d / f"{pid}.json"
-        tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, path)
+        _persist_pending_record(subsystem, pid, record)
     except Exception as e:  # pragma: no cover - disk failure path
         logger.error("Failed to stage pending %s write: %s", subsystem, e, exc_info=True)
     return record
 
 
+def _decode_pending_file(
+    pending_file: pending_store.PendingFile,
+    subsystem: str,
+) -> _PendingRecord:
+    value = json.loads(pending_file.text)
+    if not isinstance(value, dict):
+        raise ValueError("Pending record is not an object")
+    if (
+        value.get("id") != pending_file.pending_id
+        or value.get("subsystem") != subsystem
+    ):
+        raise ValueError("Pending record identity does not match its filename")
+    record = _PendingRecord(value)
+    record._pending_identity = pending_file.identity
+    return record
+
+
 def list_pending(subsystem: str) -> List[Dict[str, Any]]:
-    """Return all pending records for ``subsystem``, oldest first."""
-    d = _pending_dir(subsystem)
-    if not d.exists():
+    """Return securely validated pending records, oldest first."""
+    try:
+        pending_files = pending_store.list_pending_files(
+            get_hermes_home(),
+            subsystem,
+        )
+    except Exception as exc:
+        logger.warning("Refusing unsafe pending %s directory: %s", subsystem, exc)
         return []
+
     records: List[Dict[str, Any]] = []
-    for p in d.glob("*.json"):
+    for pending_file in pending_files:
         try:
-            records.append(json.loads(p.read_text(encoding="utf-8")))
-        except Exception:
-            logger.warning("Skipping unreadable pending record: %s", p)
-    records.sort(key=lambda r: r.get("created_at", 0))
+            records.append(_decode_pending_file(pending_file, subsystem))
+        except Exception as exc:
+            logger.warning(
+                "Skipping invalid pending record %s/%s: %s",
+                subsystem,
+                pending_file.pending_id,
+                exc,
+            )
+    records.sort(key=lambda record: record.get("created_at", 0))
     return records
 
 
 def get_pending(subsystem: str, pending_id: str) -> Optional[Dict[str, Any]]:
-    """Return a single pending record by id, or None."""
-    path = _pending_dir(subsystem) / f"{pending_id}.json"
-    if not path.exists():
-        return None
+    """Return one securely validated pending record, or None."""
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        pending_file = pending_store.read_pending_file(
+            get_hermes_home(),
+            subsystem,
+            pending_id,
+        )
+        if pending_file is None:
+            return None
+        return _decode_pending_file(pending_file, subsystem)
     except Exception:
         return None
 
 
-def discard_pending(subsystem: str, pending_id: str) -> bool:
-    """Delete a pending record. Returns True if it existed."""
-    path = _pending_dir(subsystem) / f"{pending_id}.json"
+def discard_pending(
+    subsystem: str,
+    pending_id: str,
+    *,
+    expected_record: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """Delete exactly one record, retaining any swapped replacement."""
+    expected_identity = None
+    if expected_record is not None:
+        expected_identity = getattr(expected_record, "_pending_identity", None)
+        if expected_identity is None:
+            return False
     try:
-        if path.exists():
-            path.unlink()
-            return True
-    except Exception as e:  # pragma: no cover
-        logger.error("Failed to discard pending %s/%s: %s", subsystem, pending_id, e)
-    return False
+        return pending_store.delete_pending_file(
+            get_hermes_home(),
+            subsystem,
+            pending_id,
+            expected_identity=expected_identity,
+        )
+    except Exception as exc:  # pragma: no cover - error details are logged only
+        logger.error("Failed to discard pending %s/%s: %s", subsystem, pending_id, exc)
+        return False
 
 
 def pending_count(subsystem: str) -> int:
-    """Cheap count of pending records (for notification badges)."""
-    d = _pending_dir(subsystem)
-    if not d.exists():
-        return 0
-    try:
-        return sum(1 for _ in d.glob("*.json"))
-    except Exception:
-        return 0
+    """Count only records that pass the same validation as list/get."""
+    return len(list_pending(subsystem))
 
 
 # ---------------------------------------------------------------------------
